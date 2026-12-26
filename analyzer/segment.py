@@ -11,6 +11,12 @@ def preprocess_image(image, denoise_strength=0, use_clahe=False,
     Denoising is disabled when ``denoise_strength`` is zero. CLAHE is applied
     only when ``use_clahe`` is true.
     """
+    return _preprocess_stages(image, denoise_strength, use_clahe,
+                              clahe_clip_limit, clahe_tile_grid_size)["Contrast enhanced"]
+
+
+def _preprocess_stages(image, denoise_strength, use_clahe,
+                       clahe_clip_limit=2.0, clahe_tile_grid_size=(8, 8)):
     source = np.asarray(image)
     if source.dtype != np.uint8:
         raise ValueError("Image must use 8-bit unsigned integer values")
@@ -31,17 +37,21 @@ def preprocess_image(image, denoise_strength=0, use_clahe=False,
         if (not isinstance(clahe_tile_grid_size, (tuple, list)) or len(clahe_tile_grid_size) != 2
                 or any(isinstance(v, bool) or not isinstance(v, int) or v <= 0 for v in clahe_tile_grid_size)):
             raise ValueError("clahe_tile_grid_size must contain two positive integers")
+    stages = {"Grayscale": gray.copy()}
     if denoise_strength > 0:
         gray = cv2.fastNlMeansDenoising(gray, None, float(denoise_strength))
+    stages["Denoised"] = gray.copy()
     if use_clahe:
         clahe = cv2.createCLAHE(float(clahe_clip_limit), tuple(clahe_tile_grid_size))
         gray = clahe.apply(gray)
-    return gray
+    stages["Contrast enhanced"] = gray.copy()
+    return stages
 
 
 def segment_particles(image, threshold=None, particle_polarity="dark",
                       denoise_strength=0, use_clahe=False, crop=None,
-                      morphology_kernel=3, open_iterations=1, close_iterations=1):
+                      morphology_kernel=3, open_iterations=1, close_iterations=1,
+                      return_intermediates=False):
     """Return an int32 label mask (0 background, positive particle labels).
 
     ``threshold=None`` uses Otsu's method; otherwise the value is a manual
@@ -50,8 +60,12 @@ def segment_particles(image, threshold=None, particle_polarity="dark",
     outside it remain background in the full-sized returned label mask.
     Morphological opening and closing can be disabled by setting the
     corresponding iteration count to zero.
+    When ``return_intermediates`` is true, return ``(labels, stages)`` where
+    stages contains the grayscale, preprocessing, binary, and cleaned images.
     """
-    gray = preprocess_image(image, denoise_strength=denoise_strength, use_clahe=use_clahe)
+    stages = _preprocess_stages(image, denoise_strength, use_clahe)
+    gray = stages["Contrast enhanced"]
+    full_height, full_width = gray.shape
     if particle_polarity not in ("dark", "light"):
         raise ValueError("particle_polarity must be 'dark' or 'light'")
     if threshold is not None:
@@ -79,10 +93,11 @@ def segment_particles(image, threshold=None, particle_polarity="dark",
 
     if threshold is None:
         mode = cv2.THRESH_BINARY_INV if particle_polarity == "dark" else cv2.THRESH_BINARY
-        _, binary = cv2.threshold(gray, 0, 255, mode | cv2.THRESH_OTSU)
+        actual_threshold, binary = cv2.threshold(gray, 0, 255, mode | cv2.THRESH_OTSU)
     else:
         mode = cv2.THRESH_BINARY_INV if particle_polarity == "dark" else cv2.THRESH_BINARY
-        _, binary = cv2.threshold(gray, threshold, 255, mode)
+        actual_threshold, binary = cv2.threshold(gray, threshold, 255, mode)
+    threshold_stage = binary.copy()
 
     if morphology_kernel is not None and (open_iterations or close_iterations):
         kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (morphology_kernel, morphology_kernel))
@@ -90,11 +105,23 @@ def segment_particles(image, threshold=None, particle_polarity="dark",
             binary = cv2.morphologyEx(binary, cv2.MORPH_OPEN, kernel, iterations=open_iterations)
         if close_iterations:
             binary = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, kernel, iterations=close_iterations)
+    cleaned_stage = binary.copy()
 
-    count, labels = cv2.connectedComponents(binary, connectivity=8)
-    result = np.zeros(np.asarray(image).shape[:2], dtype=np.int32)
+    _, labels = cv2.connectedComponents(binary, connectivity=8)
+    result = np.zeros((full_height, full_width), dtype=np.int32)
+    threshold_full = np.zeros((full_height, full_width), dtype=np.uint8)
+    cleaned_full = np.zeros((full_height, full_width), dtype=np.uint8)
     if crop is None:
         result[:, :] = labels
+        threshold_full[:, :] = threshold_stage
+        cleaned_full[:, :] = cleaned_stage
     else:
         result[y:y + labels.shape[0], x:x + labels.shape[1]] = labels
+        threshold_full[y:y + threshold_stage.shape[0], x:x + threshold_stage.shape[1]] = threshold_stage
+        cleaned_full[y:y + cleaned_stage.shape[0], x:x + cleaned_stage.shape[1]] = cleaned_stage
+    stages["Threshold mask"] = threshold_full
+    stages["Cleaned mask"] = cleaned_full
+    if return_intermediates:
+        stages["threshold_value"] = float(actual_threshold)
+        return result, stages
     return result

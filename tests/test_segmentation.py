@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 
 from analyzer.segment import preprocess_image, segment_particles
+from app import _threshold_count_data
 
 
 def circle_image(polarity="dark"):
@@ -29,6 +30,28 @@ def test_otsu_labels_generated_dark_circles_with_known_areas():
 def test_manual_threshold_labels_light_particles():
     labels = segment_particles(circle_image("light"), threshold=100, particle_polarity="light")
     assert len(np.unique(labels)) == 3
+
+
+def test_segmentation_returns_reusable_intermediate_images():
+    image = circle_image()
+    labels, stages = segment_particles(image, return_intermediates=True)
+    assert labels.shape == image.shape
+    assert stages["Grayscale"].shape == image.shape
+    assert stages["Denoised"].shape == image.shape
+    assert stages["Contrast enhanced"].shape == image.shape
+    assert stages["Threshold mask"].shape == image.shape
+    assert stages["Cleaned mask"].shape == image.shape
+    assert 0 <= stages["threshold_value"] <= 255
+
+
+def test_cached_threshold_sweep_includes_current_value_on_downscaled_image():
+    image = cv2.resize(circle_image(), (900, 600), interpolation=cv2.INTER_NEAREST)
+    thresholds, counts = _threshold_count_data(
+        image, "dark", 0, False, 5, 1, 1, 0.1, 128, max_dimension=300
+    )
+    assert 128 in thresholds
+    assert len(thresholds) == len(counts)
+    assert counts[thresholds.index(128)] == 2
 
 
 def test_crop_keeps_full_image_alignment_and_excludes_scale_bar_region():
