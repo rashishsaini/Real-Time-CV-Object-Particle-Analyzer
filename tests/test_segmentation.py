@@ -1,0 +1,77 @@
+"""Synthetic checks for preprocessing and interchangeable label-mask output."""
+
+import cv2
+import numpy as np
+import pytest
+
+from analyzer.segment import preprocess_image, segment_particles
+
+
+def circle_image(polarity="dark"):
+    background, foreground = (255, 0) if polarity == "dark" else (0, 255)
+    image = np.full((120, 180), background, dtype=np.uint8)
+    cv2.circle(image, (45, 60), 12, foreground, -1)
+    cv2.circle(image, (125, 60), 18, foreground, -1)
+    return image
+
+
+def test_otsu_labels_generated_dark_circles_with_known_areas():
+    labels = segment_particles(circle_image(), particle_polarity="dark")
+    values = np.unique(labels)
+    assert labels.dtype == np.int32
+    assert values[0] == 0
+    assert len(values) == 3
+    areas = sorted(np.count_nonzero(labels == label) for label in values[1:])
+    expected = sorted([np.pi * 12**2, np.pi * 18**2])
+    assert areas == pytest.approx(expected, rel=0.12)
+
+
+def test_manual_threshold_labels_light_particles():
+    labels = segment_particles(circle_image("light"), threshold=100, particle_polarity="light")
+    assert len(np.unique(labels)) == 3
+
+
+def test_crop_keeps_full_image_alignment_and_excludes_scale_bar_region():
+    image = circle_image()
+    # The second circle represents content excluded with the scale-bar strip.
+    labels = segment_particles(image, crop=(0, 0, 90, 120))
+    assert labels.shape == image.shape
+    assert len(np.unique(labels)) == 2
+    assert np.count_nonzero(labels[:, 90:]) == 0
+
+
+def test_cleanup_removes_small_noise_component():
+    image = circle_image()
+    image[10, 10] = 0
+    labels = segment_particles(image, morphology_kernel=3)
+    assert len(np.unique(labels)) == 3
+
+
+def test_preprocess_rgb_denoise_and_clahe_return_grayscale_uint8():
+    rgb = np.repeat(circle_image()[:, :, None], 3, axis=2)
+    result = preprocess_image(rgb, denoise_strength=5, use_clahe=True)
+    assert result.shape == rgb.shape[:2]
+    assert result.dtype == np.uint8
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"threshold": -1},
+        {"threshold": 256},
+        {"particle_polarity": "middle"},
+        {"crop": (-1, 0, 10, 10)},
+        {"crop": (0, 0, 500, 500)},
+        {"morphology_kernel": 2},
+        {"open_iterations": -1},
+    ],
+)
+def test_segmentation_rejects_invalid_options(kwargs):
+    with pytest.raises(ValueError):
+        segment_particles(circle_image(), **kwargs)
+
+
+@pytest.mark.parametrize("image", [np.zeros((2, 2), dtype=np.uint16), np.zeros((2, 2, 4), dtype=np.uint8)])
+def test_preprocessing_rejects_unsupported_images(image):
+    with pytest.raises(ValueError):
+        preprocess_image(image)

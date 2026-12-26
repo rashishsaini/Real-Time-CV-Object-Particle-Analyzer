@@ -12,7 +12,6 @@ from analyzer import calibration, io, measure, segment, stats
 @pytest.mark.parametrize(
     ("function", "args"),
     [
-        (segment.segment_particles, (None,)),
         (measure.measure_particles, (None,)),
         (stats.summarize_sizes, ([],)),
         (stats.size_distribution, ([],)),
