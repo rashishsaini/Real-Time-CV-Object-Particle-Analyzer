@@ -32,6 +32,23 @@ def test_manual_threshold_labels_light_particles():
     assert len(np.unique(labels)) == 3
 
 
+def test_watershed_splits_overlapping_generated_circles():
+    image = np.full((100, 140), 255, dtype=np.uint8)
+    cv2.circle(image, (58, 50), 22, 0, -1)
+    cv2.circle(image, (82, 50), 22, 0, -1)
+    merged = segment_particles(image, threshold=100, morphology_kernel=None)
+    split = segment_particles(
+        image,
+        threshold=100,
+        morphology_kernel=None,
+        use_watershed=True,
+        peak_separation=10,
+    )
+    assert int(merged.max()) == 1
+    assert split.dtype == np.int32
+    assert int(split.max()) == 2
+
+
 def test_segmentation_returns_reusable_intermediate_images():
     image = circle_image()
     labels, stages = segment_particles(image, return_intermediates=True)
@@ -49,6 +66,7 @@ def test_cached_threshold_sweep_includes_current_value_on_downscaled_image():
     image = cv2.resize(circle_image(), (900, 600), interpolation=cv2.INTER_NEAREST)
     thresholds, counts = _threshold_count_data(
         image, "dark", 0, False, 5, 1, 1, 0.1, 128, False, 51,
+        False, 10,
         max_dimension=300
     )
     assert 128 in thresholds
@@ -124,6 +142,7 @@ def test_preprocess_rgb_denoise_and_clahe_return_grayscale_uint8():
         {"morphology_kernel": 2},
         {"open_iterations": -1},
         {"illumination_kernel": 10},
+        {"peak_separation": 0},
     ],
 )
 def test_segmentation_rejects_invalid_options(kwargs):

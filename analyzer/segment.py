@@ -76,11 +76,38 @@ def _preprocess_stages(image, denoise_strength, use_clahe,
     return stages
 
 
+def _watershed_split(binary, peak_separation):
+    """Split connected foreground regions at separated distance-map peaks."""
+    distance = cv2.distanceTransform(binary, cv2.DIST_L2, 5)
+    diameter = 2 * peak_separation + 1
+    local_max = cv2.dilate(distance, np.ones((diameter, diameter), dtype=np.uint8))
+    peaks = ((distance > 0) & (distance >= local_max - 1e-5)).astype(np.uint8)
+    peak_count, peak_labels = cv2.connectedComponents(peaks, connectivity=8)
+    if peak_count <= 1:
+        return cv2.connectedComponents(binary, connectivity=8)[1]
+
+    markers = np.zeros(binary.shape, dtype=np.int32)
+    markers[binary == 0] = 1
+    markers[peaks > 0] = peak_labels[peaks > 0] + 1
+    maximum = float(distance.max())
+    if maximum <= 0:
+        return cv2.connectedComponents(binary, connectivity=8)[1]
+    topography = np.clip(255.0 - distance * (255.0 / maximum), 0, 255).astype(np.uint8)
+    surface = cv2.cvtColor(topography, cv2.COLOR_GRAY2BGR)
+    watershed = cv2.watershed(surface, markers)
+
+    labels = np.zeros(binary.shape, dtype=np.int32)
+    for output_label, marker_label in enumerate(sorted(np.unique(watershed[(binary > 0) & (watershed > 1)])), start=1):
+        labels[(binary > 0) & (watershed == marker_label)] = output_label
+    return labels
+
+
 def segment_particles(image, threshold=None, particle_polarity="dark",
                       denoise_strength=0, use_clahe=False, crop=None,
                       morphology_kernel=3, open_iterations=1, close_iterations=1,
                       return_intermediates=False, illumination_correction=False,
-                      illumination_kernel=101):
+                      illumination_kernel=101, use_watershed=False,
+                      peak_separation=10):
     """Return an int32 label mask (0 background, positive particle labels).
 
     ``threshold=None`` uses Otsu's method; otherwise the value is a manual
@@ -90,6 +117,8 @@ def segment_particles(image, threshold=None, particle_polarity="dark",
     Morphological opening and closing can be disabled by setting the
     corresponding iteration count to zero. For illumination correction, choose
     an odd ``illumination_kernel`` larger than the biggest particle.
+    When ``use_watershed`` is true, distance-transform peaks separated by at
+    least ``peak_separation`` pixels seed watershed splitting.
     When ``return_intermediates`` is true, return ``(labels, stages)`` where
     stages contains the grayscale, preprocessing, binary, and cleaned images.
     """
@@ -127,6 +156,10 @@ def segment_particles(image, threshold=None, particle_polarity="dark",
         if (isinstance(morphology_kernel, bool) or not isinstance(morphology_kernel, int)
                 or morphology_kernel <= 0 or morphology_kernel % 2 == 0):
             raise ValueError("morphology_kernel must be a positive odd integer or None")
+    if not isinstance(use_watershed, bool):
+        raise ValueError("use_watershed must be a boolean")
+    if isinstance(peak_separation, bool) or not isinstance(peak_separation, int) or peak_separation <= 0:
+        raise ValueError("peak_separation must be a positive integer")
 
     if threshold is None:
         mode = cv2.THRESH_BINARY_INV if particle_polarity == "dark" else cv2.THRESH_BINARY
@@ -144,7 +177,10 @@ def segment_particles(image, threshold=None, particle_polarity="dark",
             binary = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, kernel, iterations=close_iterations)
     cleaned_stage = binary.copy()
 
-    _, labels = cv2.connectedComponents(binary, connectivity=8)
+    if use_watershed:
+        labels = _watershed_split(binary, peak_separation)
+    else:
+        _, labels = cv2.connectedComponents(binary, connectivity=8)
     result = np.zeros((full_height, full_width), dtype=np.int32)
     threshold_full = np.zeros((full_height, full_width), dtype=np.uint8)
     cleaned_full = np.zeros((full_height, full_width), dtype=np.uint8)

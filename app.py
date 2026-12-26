@@ -20,7 +20,8 @@ def _scaled_odd_kernel(kernel_size, scale):
 def _threshold_count_data(image, polarity, denoise_strength, use_clahe,
                           morphology_kernel, open_iterations, close_iterations,
                           crop_fraction, marked_threshold, illumination_correction,
-                          illumination_kernel, max_dimension=480):
+                          illumination_kernel, use_watershed, peak_separation,
+                          max_dimension=480):
     """Count particles across thresholds on a cached, scaled-down image."""
     height, width = image.shape[:2]
     scale = min(1.0, max_dimension / max(height, width))
@@ -37,6 +38,7 @@ def _threshold_count_data(image, polarity, denoise_strength, use_clahe,
         crop = (0, 0, small_width, crop_height)
     kernel = _scaled_odd_kernel(morphology_kernel, scale)
     scaled_illumination_kernel = _scaled_odd_kernel(illumination_kernel, scale)
+    scaled_peak_separation = max(1, int(round(peak_separation * scale)))
     thresholds = sorted(set(range(0, 256, 16)) | {255, int(round(marked_threshold))})
     counts = []
     for value in thresholds:
@@ -52,6 +54,8 @@ def _threshold_count_data(image, polarity, denoise_strength, use_clahe,
             close_iterations=close_iterations,
             illumination_correction=illumination_correction,
             illumination_kernel=scaled_illumination_kernel,
+            use_watershed=use_watershed,
+            peak_separation=scaled_peak_separation,
         )
         counts.append(int(labels.max()))
     return thresholds, counts
@@ -85,6 +89,12 @@ def main():
         morphology_kernel = st.select_slider("Cleanup kernel size", options=[1, 3, 5, 7, 9, 11, 13, 15], value=3)
         open_iterations = st.slider("Opening iterations", 0, 3, 1)
         close_iterations = st.slider("Closing iterations", 0, 3, 1)
+        use_watershed = st.checkbox("Split touching particles (watershed)")
+        peak_separation = st.slider(
+            "Watershed peak separation (pixels)", 1, 100, 10,
+            disabled=not use_watershed,
+            help="Minimum spacing used to identify separate distance-transform peaks.",
+        )
         exclude_bottom = st.checkbox("Exclude bottom strip (scale bar)")
         excluded_percent = st.slider("Bottom strip to exclude (%)", 1, 40, 10, disabled=not exclude_bottom)
 
@@ -111,6 +121,8 @@ def main():
         return_intermediates=True,
         illumination_correction=illumination_correction,
         illumination_kernel=illumination_kernel,
+        use_watershed=use_watershed,
+        peak_separation=peak_separation,
     )
     particle_count = int(labels.max())
     current_threshold = intermediates["threshold_value"]
@@ -146,6 +158,8 @@ def main():
         current_threshold,
         illumination_correction,
         illumination_kernel,
+        use_watershed,
+        peak_separation,
     )
     marked_count = counts[thresholds.index(int(round(current_threshold)))]
     figure = go.Figure()
