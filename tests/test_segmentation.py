@@ -38,6 +38,7 @@ def test_segmentation_returns_reusable_intermediate_images():
     assert labels.shape == image.shape
     assert stages["Grayscale"].shape == image.shape
     assert stages["Denoised"].shape == image.shape
+    assert stages["Illumination corrected"].shape == image.shape
     assert stages["Contrast enhanced"].shape == image.shape
     assert stages["Threshold mask"].shape == image.shape
     assert stages["Cleaned mask"].shape == image.shape
@@ -47,7 +48,8 @@ def test_segmentation_returns_reusable_intermediate_images():
 def test_cached_threshold_sweep_includes_current_value_on_downscaled_image():
     image = cv2.resize(circle_image(), (900, 600), interpolation=cv2.INTER_NEAREST)
     thresholds, counts = _threshold_count_data(
-        image, "dark", 0, False, 5, 1, 1, 0.1, 128, max_dimension=300
+        image, "dark", 0, False, 5, 1, 1, 0.1, 128, False, 51,
+        max_dimension=300
     )
     assert 128 in thresholds
     assert len(thresholds) == len(counts)
@@ -70,6 +72,40 @@ def test_cleanup_removes_small_noise_component():
     assert len(np.unique(labels)) == 3
 
 
+def test_dark_particle_illumination_correction_flattens_gradient_and_preserves_particles():
+    image = np.tile(np.linspace(80, 220, 600, dtype=np.uint8), (120, 1))
+    cv2.circle(image, (150, 60), 9, 20, -1)
+    cv2.circle(image, (450, 60), 9, 20, -1)
+    labels, stages = segment_particles(
+        image,
+        threshold=160,
+        particle_polarity="dark",
+        illumination_correction=True,
+        illumination_kernel=41,
+        morphology_kernel=3,
+        return_intermediates=True,
+    )
+    corrected_background = stages["Illumination corrected"][20:40]
+    assert float(corrected_background.std()) < 5.0
+    assert int(labels.max()) == 2
+
+
+def test_light_particle_correction_subtracts_opening_background():
+    image = np.tile(np.linspace(60, 180, 180, dtype=np.uint8), (100, 1))
+    cv2.circle(image, (45, 50), 8, 250, -1)
+    cv2.circle(image, (135, 50), 8, 250, -1)
+    labels, stages = segment_particles(
+        image,
+        threshold=80,
+        particle_polarity="light",
+        illumination_correction=True,
+        illumination_kernel=35,
+        return_intermediates=True,
+    )
+    assert int(labels.max()) == 2
+    assert stages["Illumination corrected"].max() > 150
+
+
 def test_preprocess_rgb_denoise_and_clahe_return_grayscale_uint8():
     rgb = np.repeat(circle_image()[:, :, None], 3, axis=2)
     result = preprocess_image(rgb, denoise_strength=5, use_clahe=True)
@@ -87,6 +123,7 @@ def test_preprocess_rgb_denoise_and_clahe_return_grayscale_uint8():
         {"crop": (0, 0, 500, 500)},
         {"morphology_kernel": 2},
         {"open_iterations": -1},
+        {"illumination_kernel": 10},
     ],
 )
 def test_segmentation_rejects_invalid_options(kwargs):

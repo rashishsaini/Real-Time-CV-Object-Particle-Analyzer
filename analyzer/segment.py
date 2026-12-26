@@ -5,18 +5,24 @@ import numpy as np
 
 
 def preprocess_image(image, denoise_strength=0, use_clahe=False,
-                     clahe_clip_limit=2.0, clahe_tile_grid_size=(8, 8)):
+                     clahe_clip_limit=2.0, clahe_tile_grid_size=(8, 8),
+                     illumination_correction=False, particle_polarity="dark",
+                     illumination_kernel=101):
     """Convert an 8-bit grayscale or RGB image to preprocessed grayscale.
 
     Denoising is disabled when ``denoise_strength`` is zero. CLAHE is applied
     only when ``use_clahe`` is true.
     """
     return _preprocess_stages(image, denoise_strength, use_clahe,
-                              clahe_clip_limit, clahe_tile_grid_size)["Contrast enhanced"]
+                              clahe_clip_limit, clahe_tile_grid_size,
+                              illumination_correction, particle_polarity,
+                              illumination_kernel)["Contrast enhanced"]
 
 
 def _preprocess_stages(image, denoise_strength, use_clahe,
-                       clahe_clip_limit=2.0, clahe_tile_grid_size=(8, 8)):
+                       clahe_clip_limit=2.0, clahe_tile_grid_size=(8, 8),
+                       illumination_correction=False, particle_polarity="dark",
+                       illumination_kernel=101):
     source = np.asarray(image)
     if source.dtype != np.uint8:
         raise ValueError("Image must use 8-bit unsigned integer values")
@@ -31,6 +37,13 @@ def _preprocess_stages(image, denoise_strength, use_clahe,
         raise ValueError("denoise_strength must be a nonnegative number")
     if not isinstance(use_clahe, bool):
         raise ValueError("use_clahe must be a boolean")
+    if not isinstance(illumination_correction, bool):
+        raise ValueError("illumination_correction must be a boolean")
+    if particle_polarity not in ("dark", "light"):
+        raise ValueError("particle_polarity must be 'dark' or 'light'")
+    if (isinstance(illumination_kernel, bool) or not isinstance(illumination_kernel, int)
+            or illumination_kernel <= 0 or illumination_kernel % 2 == 0):
+        raise ValueError("illumination_kernel must be a positive odd integer")
     if use_clahe:
         if not isinstance(clahe_clip_limit, (int, float)) or clahe_clip_limit <= 0:
             raise ValueError("clahe_clip_limit must be positive")
@@ -41,6 +54,21 @@ def _preprocess_stages(image, denoise_strength, use_clahe,
     if denoise_strength > 0:
         gray = cv2.fastNlMeansDenoising(gray, None, float(denoise_strength))
     stages["Denoised"] = gray.copy()
+    if illumination_correction:
+        shape = (illumination_kernel, illumination_kernel)
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, shape)
+        operation = cv2.MORPH_CLOSE if particle_polarity == "dark" else cv2.MORPH_OPEN
+        border = illumination_kernel // 2
+        padded = cv2.copyMakeBorder(gray, border, border, border, border, cv2.BORDER_REFLECT)
+        background = cv2.morphologyEx(padded, operation, kernel)[
+            border:border + gray.shape[0], border:border + gray.shape[1]
+        ]
+        if particle_polarity == "dark":
+            corrected = gray.astype(np.float32) / np.maximum(background.astype(np.float32), 1.0) * 255.0
+        else:
+            corrected = gray.astype(np.int16) - background.astype(np.int16)
+        gray = np.clip(corrected, 0, 255).astype(np.uint8)
+    stages["Illumination corrected"] = gray.copy()
     if use_clahe:
         clahe = cv2.createCLAHE(float(clahe_clip_limit), tuple(clahe_tile_grid_size))
         gray = clahe.apply(gray)
@@ -51,7 +79,8 @@ def _preprocess_stages(image, denoise_strength, use_clahe,
 def segment_particles(image, threshold=None, particle_polarity="dark",
                       denoise_strength=0, use_clahe=False, crop=None,
                       morphology_kernel=3, open_iterations=1, close_iterations=1,
-                      return_intermediates=False):
+                      return_intermediates=False, illumination_correction=False,
+                      illumination_kernel=101):
     """Return an int32 label mask (0 background, positive particle labels).
 
     ``threshold=None`` uses Otsu's method; otherwise the value is a manual
@@ -59,11 +88,19 @@ def segment_particles(image, threshold=None, particle_polarity="dark",
     ``crop`` is an optional ``(x, y, width, height)`` processing region. Pixels
     outside it remain background in the full-sized returned label mask.
     Morphological opening and closing can be disabled by setting the
-    corresponding iteration count to zero.
+    corresponding iteration count to zero. For illumination correction, choose
+    an odd ``illumination_kernel`` larger than the biggest particle.
     When ``return_intermediates`` is true, return ``(labels, stages)`` where
     stages contains the grayscale, preprocessing, binary, and cleaned images.
     """
-    stages = _preprocess_stages(image, denoise_strength, use_clahe)
+    stages = _preprocess_stages(
+        image,
+        denoise_strength,
+        use_clahe,
+        illumination_correction=illumination_correction,
+        particle_polarity=particle_polarity,
+        illumination_kernel=illumination_kernel,
+    )
     gray = stages["Contrast enhanced"]
     full_height, full_width = gray.shape
     if particle_polarity not in ("dark", "light"):

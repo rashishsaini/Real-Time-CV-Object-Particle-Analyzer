@@ -19,7 +19,8 @@ def _scaled_odd_kernel(kernel_size, scale):
 @st.cache_data(show_spinner=False)
 def _threshold_count_data(image, polarity, denoise_strength, use_clahe,
                           morphology_kernel, open_iterations, close_iterations,
-                          crop_fraction, marked_threshold, max_dimension=480):
+                          crop_fraction, marked_threshold, illumination_correction,
+                          illumination_kernel, max_dimension=480):
     """Count particles across thresholds on a cached, scaled-down image."""
     height, width = image.shape[:2]
     scale = min(1.0, max_dimension / max(height, width))
@@ -35,6 +36,7 @@ def _threshold_count_data(image, polarity, denoise_strength, use_clahe,
         crop_height = max(1, min(small_height, int(round(small_height * (1 - crop_fraction)))))
         crop = (0, 0, small_width, crop_height)
     kernel = _scaled_odd_kernel(morphology_kernel, scale)
+    scaled_illumination_kernel = _scaled_odd_kernel(illumination_kernel, scale)
     thresholds = sorted(set(range(0, 256, 16)) | {255, int(round(marked_threshold))})
     counts = []
     for value in thresholds:
@@ -48,6 +50,8 @@ def _threshold_count_data(image, polarity, denoise_strength, use_clahe,
             morphology_kernel=kernel,
             open_iterations=open_iterations,
             close_iterations=close_iterations,
+            illumination_correction=illumination_correction,
+            illumination_kernel=scaled_illumination_kernel,
         )
         counts.append(int(labels.max()))
     return thresholds, counts
@@ -72,6 +76,12 @@ def main():
         threshold = st.slider("Manual threshold", 0, 255, 128, disabled=threshold_mode == "Otsu")
         denoise_strength = st.slider("Denoise strength", 0, 20, 0)
         use_clahe = st.checkbox("Apply CLAHE")
+        illumination_correction = st.checkbox("Correct uneven illumination")
+        illumination_kernel = st.slider(
+            "Illumination background kernel", 3, 501, 101, step=2,
+            disabled=not illumination_correction,
+            help="Choose an odd kernel size larger than the biggest particle.",
+        )
         morphology_kernel = st.select_slider("Cleanup kernel size", options=[1, 3, 5, 7, 9, 11, 13, 15], value=3)
         open_iterations = st.slider("Opening iterations", 0, 3, 1)
         close_iterations = st.slider("Closing iterations", 0, 3, 1)
@@ -99,6 +109,8 @@ def main():
         open_iterations=open_iterations,
         close_iterations=close_iterations,
         return_intermediates=True,
+        illumination_correction=illumination_correction,
+        illumination_kernel=illumination_kernel,
     )
     particle_count = int(labels.max())
     current_threshold = intermediates["threshold_value"]
@@ -109,10 +121,17 @@ def main():
     overlay_col.image(_contour_overlay(image, labels), caption="Particle contours", use_container_width=True)
 
     st.subheader("Processing pipeline")
-    stage_names = ["Grayscale", "Denoised", "Contrast enhanced", "Threshold mask", "Cleaned mask"]
+    stage_names = [
+        ("Grayscale", "Grayscale"),
+        ("Denoised", "Denoised"),
+        ("Illumination corrected", "Illumination corrected" if illumination_correction else "Illumination correction off"),
+        ("Contrast enhanced", "Contrast enhanced"),
+        ("Threshold mask", "Threshold mask"),
+        ("Cleaned mask", "Cleaned mask"),
+    ]
     stage_columns = st.columns(len(stage_names))
-    for column, name in zip(stage_columns, stage_names):
-        column.image(intermediates[name], caption=name, use_container_width=True, clamp=True)
+    for column, (name, caption) in zip(stage_columns, stage_names):
+        column.image(intermediates[name], caption=caption, use_container_width=True, clamp=True)
 
     st.subheader("Particle count vs threshold")
     thresholds, counts = _threshold_count_data(
@@ -125,6 +144,8 @@ def main():
         close_iterations,
         crop_fraction,
         current_threshold,
+        illumination_correction,
+        illumination_kernel,
     )
     marked_count = counts[thresholds.index(int(round(current_threshold)))]
     figure = go.Figure()
