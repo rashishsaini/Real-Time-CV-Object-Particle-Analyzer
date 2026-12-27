@@ -7,6 +7,7 @@ import streamlit as st
 
 from analyzer.io import load_image
 from analyzer.segment import segment_particles
+from analyzer.yolo_segment import masks_to_label_mask, predict_yolo_masks
 
 
 def _scaled_odd_kernel(kernel_size, scale):
@@ -69,63 +70,108 @@ def _contour_overlay(image, labels):
     return overlay
 
 
+@st.cache_data(show_spinner="Running YOLO segmentation...")
+def _cached_yolo_masks(image, weights_path, iou, image_size, max_det):
+    """Cache detections made with a low score floor for confidence plotting."""
+    return predict_yolo_masks(
+        image,
+        weights_path=weights_path,
+        confidence=0.001,
+        iou=iou,
+        image_size=image_size,
+        max_det=max_det,
+    )
+
+
 def main():
     st.title("Image-Based Particle Analyzer")
     uploaded = st.file_uploader("Upload an image", type=["png", "jpg", "jpeg", "tif", "tiff"])
 
     with st.sidebar:
         st.header("Segmentation settings")
-        polarity = st.selectbox("Particle appearance", ["dark", "light"])
-        threshold_mode = st.radio("Threshold", ["Otsu", "Manual"])
-        threshold = st.slider("Manual threshold", 0, 255, 128, disabled=threshold_mode == "Otsu")
-        denoise_strength = st.slider("Denoise strength", 0, 20, 0)
-        use_clahe = st.checkbox("Apply CLAHE")
-        illumination_correction = st.checkbox("Correct uneven illumination")
-        illumination_kernel = st.slider(
-            "Illumination background kernel", 3, 501, 101, step=2,
-            disabled=not illumination_correction,
-            help="Choose an odd kernel size larger than the biggest particle.",
-        )
-        morphology_kernel = st.select_slider("Cleanup kernel size", options=[1, 3, 5, 7, 9, 11, 13, 15], value=3)
-        open_iterations = st.slider("Opening iterations", 0, 3, 1)
-        close_iterations = st.slider("Closing iterations", 0, 3, 1)
-        use_watershed = st.checkbox("Split touching particles (watershed)")
-        peak_separation = st.slider(
-            "Watershed peak separation (pixels)", 1, 100, 10,
-            disabled=not use_watershed,
-            help="Minimum spacing used to identify separate distance-transform peaks.",
-        )
-        exclude_bottom = st.checkbox("Exclude bottom strip (scale bar)")
-        excluded_percent = st.slider("Bottom strip to exclude (%)", 1, 40, 10, disabled=not exclude_bottom)
+        method = st.selectbox("Segmentation method", ["OpenCV + watershed", "YOLOv8-seg"])
+        if method == "YOLOv8-seg":
+            yolo_confidence = st.slider("Confidence", 0.01, 1.0, 0.25, step=0.01)
+            yolo_iou = st.slider("IoU", 0.0, 1.0, 0.7, step=0.01)
+            yolo_image_size = st.select_slider("Image size", options=[320, 416, 512, 640, 768, 960, 1280, 1536], value=640)
+            yolo_max_det = st.number_input("Maximum detections", min_value=1, max_value=10000, value=1000, step=100)
+            yolo_weights = st.text_input("Weights path", value="yolov8n-seg.pt")
+        else:
+            polarity = st.selectbox("Particle appearance", ["dark", "light"])
+            threshold_mode = st.radio("Threshold", ["Otsu", "Manual"])
+            threshold = st.slider("Manual threshold", 0, 255, 128, disabled=threshold_mode == "Otsu")
+            denoise_strength = st.slider("Denoise strength", 0, 20, 0)
+            use_clahe = st.checkbox("Apply CLAHE")
+            illumination_correction = st.checkbox("Correct uneven illumination")
+            illumination_kernel = st.slider(
+                "Illumination background kernel", 3, 501, 101, step=2,
+                disabled=not illumination_correction,
+                help="Choose an odd kernel size larger than the biggest particle.",
+            )
+            morphology_kernel = st.select_slider("Cleanup kernel size", options=[1, 3, 5, 7, 9, 11, 13, 15], value=3)
+            open_iterations = st.slider("Opening iterations", 0, 3, 1)
+            close_iterations = st.slider("Closing iterations", 0, 3, 1)
+            use_watershed = st.checkbox("Split touching particles (watershed)")
+            peak_separation = st.slider(
+                "Watershed peak separation (pixels)", 1, 100, 10,
+                disabled=not use_watershed,
+                help="Minimum spacing used to identify separate distance-transform peaks.",
+            )
+            exclude_bottom = st.checkbox("Exclude bottom strip (scale bar)")
+            excluded_percent = st.slider("Bottom strip to exclude (%)", 1, 40, 10, disabled=not exclude_bottom)
 
     if uploaded is None:
         st.info("Upload an image to begin.")
         return
 
     image = load_image(uploaded.getvalue())
-    crop_fraction = excluded_percent / 100 if exclude_bottom else 0.0
-    crop = None
-    if crop_fraction:
-        crop = (0, 0, image.shape[1], max(1, int(round(image.shape[0] * (1 - crop_fraction)))))
-    chosen_threshold = threshold if threshold_mode == "Manual" else None
-    labels, intermediates = segment_particles(
-        image,
-        threshold=chosen_threshold,
-        particle_polarity=polarity,
-        denoise_strength=denoise_strength,
-        use_clahe=use_clahe,
-        crop=crop,
-        morphology_kernel=morphology_kernel,
-        open_iterations=open_iterations,
-        close_iterations=close_iterations,
-        return_intermediates=True,
-        illumination_correction=illumination_correction,
-        illumination_kernel=illumination_kernel,
-        use_watershed=use_watershed,
-        peak_separation=peak_separation,
-    )
+    crop_fraction = 0.0
+    if method == "YOLOv8-seg":
+        try:
+            masks, confidences = _cached_yolo_masks(
+                image, yolo_weights, yolo_iou, yolo_image_size, int(yolo_max_det)
+            )
+            labels = masks_to_label_mask(masks, confidences, image.shape, yolo_confidence)
+        except Exception as exc:
+            st.error(f"YOLO segmentation failed: {exc}")
+            return
+        yolo_union = np.where(labels > 0, 255, 0).astype(np.uint8)
+        label_visual = cv2.applyColorMap((labels % 256).astype(np.uint8), cv2.COLORMAP_TURBO)
+        label_visual = cv2.cvtColor(label_visual, cv2.COLOR_BGR2RGB)
+        label_visual[labels == 0] = 0
+        pipeline_images = [("YOLO mask", yolo_union), ("Instance labels", label_visual)]
+    else:
+        crop_fraction = excluded_percent / 100 if exclude_bottom else 0.0
+        crop = None
+        if crop_fraction:
+            crop = (0, 0, image.shape[1], max(1, int(round(image.shape[0] * (1 - crop_fraction)))))
+        chosen_threshold = threshold if threshold_mode == "Manual" else None
+        labels, intermediates = segment_particles(
+            image,
+            threshold=chosen_threshold,
+            particle_polarity=polarity,
+            denoise_strength=denoise_strength,
+            use_clahe=use_clahe,
+            crop=crop,
+            morphology_kernel=morphology_kernel,
+            open_iterations=open_iterations,
+            close_iterations=close_iterations,
+            return_intermediates=True,
+            illumination_correction=illumination_correction,
+            illumination_kernel=illumination_kernel,
+            use_watershed=use_watershed,
+            peak_separation=peak_separation,
+        )
+        pipeline_images = [
+            ("Grayscale", intermediates["Grayscale"]),
+            ("Denoised", intermediates["Denoised"]),
+            ("Illumination corrected" if illumination_correction else "Illumination correction off", intermediates["Illumination corrected"]),
+            ("Contrast enhanced", intermediates["Contrast enhanced"]),
+            ("Threshold mask", intermediates["Threshold mask"]),
+            ("Cleaned mask", intermediates["Cleaned mask"]),
+        ]
+        current_threshold = intermediates["threshold_value"]
     particle_count = int(labels.max())
-    current_threshold = intermediates["threshold_value"]
 
     st.subheader(f"Detected particles: {particle_count}")
     original_col, overlay_col = st.columns(2)
@@ -133,43 +179,51 @@ def main():
     overlay_col.image(_contour_overlay(image, labels), caption="Particle contours", use_container_width=True)
 
     st.subheader("Processing pipeline")
-    stage_names = [
-        ("Grayscale", "Grayscale"),
-        ("Denoised", "Denoised"),
-        ("Illumination corrected", "Illumination corrected" if illumination_correction else "Illumination correction off"),
-        ("Contrast enhanced", "Contrast enhanced"),
-        ("Threshold mask", "Threshold mask"),
-        ("Cleaned mask", "Cleaned mask"),
-    ]
-    stage_columns = st.columns(len(stage_names))
-    for column, (name, caption) in zip(stage_columns, stage_names):
-        column.image(intermediates[name], caption=caption, use_container_width=True, clamp=True)
+    stage_columns = st.columns(len(pipeline_images))
+    for column, (caption, stage_image) in zip(stage_columns, pipeline_images):
+        column.image(stage_image, caption=caption, use_container_width=True, clamp=True)
 
-    st.subheader("Particle count vs threshold")
-    thresholds, counts = _threshold_count_data(
-        image,
-        polarity,
-        denoise_strength,
-        use_clahe,
-        morphology_kernel,
-        open_iterations,
-        close_iterations,
-        crop_fraction,
-        current_threshold,
-        illumination_correction,
-        illumination_kernel,
-        use_watershed,
-        peak_separation,
-    )
-    marked_count = counts[thresholds.index(int(round(current_threshold)))]
     figure = go.Figure()
-    figure.add_trace(go.Scatter(x=thresholds, y=counts, mode="lines+markers", name="Count"))
-    figure.add_trace(go.Scatter(
-        x=[current_threshold], y=[marked_count], mode="markers", name="Current threshold",
-        marker={"size": 12, "color": "red", "symbol": "diamond"},
-    ))
-    figure.add_vline(x=current_threshold, line_dash="dash", line_color="red")
-    figure.update_layout(xaxis_title="Threshold", yaxis_title="Particle count", height=380)
+    if method == "YOLOv8-seg":
+        st.subheader("Particle count vs confidence")
+        confidence_values = sorted(set([round(index / 20, 2) for index in range(1, 21)] + [yolo_confidence]))
+        confidence_counts = [
+            int(masks_to_label_mask(masks, confidences, image.shape, value).max())
+            for value in confidence_values
+        ]
+        marked_count = confidence_counts[confidence_values.index(yolo_confidence)]
+        figure.add_trace(go.Scatter(x=confidence_values, y=confidence_counts, mode="lines+markers", name="Count"))
+        figure.add_trace(go.Scatter(
+            x=[yolo_confidence], y=[marked_count], mode="markers", name="Current confidence",
+            marker={"size": 12, "color": "red", "symbol": "diamond"},
+        ))
+        figure.add_vline(x=yolo_confidence, line_dash="dash", line_color="red")
+        figure.update_layout(xaxis_title="Confidence", yaxis_title="Particle count", height=380)
+    else:
+        st.subheader("Particle count vs threshold")
+        thresholds, counts = _threshold_count_data(
+            image,
+            polarity,
+            denoise_strength,
+            use_clahe,
+            morphology_kernel,
+            open_iterations,
+            close_iterations,
+            crop_fraction,
+            current_threshold,
+            illumination_correction,
+            illumination_kernel,
+            use_watershed,
+            peak_separation,
+        )
+        marked_count = counts[thresholds.index(int(round(current_threshold)))]
+        figure.add_trace(go.Scatter(x=thresholds, y=counts, mode="lines+markers", name="Count"))
+        figure.add_trace(go.Scatter(
+            x=[current_threshold], y=[marked_count], mode="markers", name="Current threshold",
+            marker={"size": 12, "color": "red", "symbol": "diamond"},
+        ))
+        figure.add_vline(x=current_threshold, line_dash="dash", line_color="red")
+        figure.update_layout(xaxis_title="Threshold", yaxis_title="Particle count", height=380)
     st.plotly_chart(figure, use_container_width=True)
 
 
