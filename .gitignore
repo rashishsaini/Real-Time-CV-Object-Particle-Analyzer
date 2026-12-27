@@ -5,4 +5,8 @@ __pycache__/
 venv/
 *.egg-info/
 *.pt
+emps/
+prepared_emps/
+emps_yolo/
+runs/
 .streamlit/secrets.toml
