@@ -66,7 +66,7 @@ def test_cached_threshold_sweep_includes_current_value_on_downscaled_image():
     image = cv2.resize(circle_image(), (900, 600), interpolation=cv2.INTER_NEAREST)
     thresholds, counts = _threshold_count_data(
         image, "dark", 0, False, 5, 1, 1, 0.1, 128, False, 51,
-        False, 10,
+        False, 10, 0, False,
         max_dimension=300
     )
     assert 128 in thresholds

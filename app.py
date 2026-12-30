@@ -6,6 +6,8 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from analyzer.io import load_image
+from analyzer.calibration import calibrate_scale
+from analyzer.measure import measure_particles
 from analyzer.segment import segment_particles
 from analyzer.yolo_segment import masks_to_label_mask, predict_yolo_masks
 
@@ -22,6 +24,7 @@ def _threshold_count_data(image, polarity, denoise_strength, use_clahe,
                           morphology_kernel, open_iterations, close_iterations,
                           crop_fraction, marked_threshold, illumination_correction,
                           illumination_kernel, use_watershed, peak_separation,
+                          min_area_px, exclude_border,
                           max_dimension=480):
     """Count particles across thresholds on a cached, scaled-down image."""
     height, width = image.shape[:2]
@@ -40,6 +43,7 @@ def _threshold_count_data(image, polarity, denoise_strength, use_clahe,
     kernel = _scaled_odd_kernel(morphology_kernel, scale)
     scaled_illumination_kernel = _scaled_odd_kernel(illumination_kernel, scale)
     scaled_peak_separation = max(1, int(round(peak_separation * scale)))
+    scaled_min_area = min_area_px * scale * scale
     thresholds = sorted(set(range(0, 256, 16)) | {255, int(round(marked_threshold))})
     counts = []
     for value in thresholds:
@@ -58,15 +62,29 @@ def _threshold_count_data(image, polarity, denoise_strength, use_clahe,
             use_watershed=use_watershed,
             peak_separation=scaled_peak_separation,
         )
-        counts.append(int(labels.max()))
+        counts.append(len(measure_particles(
+            labels, min_area_px=scaled_min_area, exclude_border=exclude_border
+        )))
     return thresholds, counts
 
 
-def _contour_overlay(image, labels):
+def _contour_overlay(image, labels, measurements):
     overlay = image.copy()
-    binary = np.where(labels > 0, 255, 0).astype(np.uint8)
-    contours, _ = cv2.findContours(binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    cv2.drawContours(overlay, contours, -1, (255, 40, 30), 2)
+    font_scale = max(0.4, min(image.shape[:2]) / 700.0)
+    for number, particle_id in enumerate(measurements["particle_id"], start=1):
+        binary = (labels == int(particle_id)).astype(np.uint8) * 255
+        contours, _ = cv2.findContours(binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if not contours:
+            continue
+        cv2.drawContours(overlay, contours, -1, (255, 50, 30), 2)
+        moments = cv2.moments(binary, binaryImage=True)
+        if moments["m00"]:
+            center = (int(moments["m10"] / moments["m00"]), int(moments["m01"] / moments["m00"]))
+            text = str(number)
+            cv2.putText(overlay, text, center, cv2.FONT_HERSHEY_SIMPLEX,
+                        font_scale, (0, 0, 0), 3, cv2.LINE_AA)
+            cv2.putText(overlay, text, center, cv2.FONT_HERSHEY_SIMPLEX,
+                        font_scale, (255, 255, 0), 1, cv2.LINE_AA)
     return overlay
 
 
@@ -119,6 +137,15 @@ def main():
             )
             exclude_bottom = st.checkbox("Exclude bottom strip (scale bar)")
             excluded_percent = st.slider("Bottom strip to exclude (%)", 1, 40, 10, disabled=not exclude_bottom)
+        st.divider()
+        min_area_px = st.number_input("Minimum particle area (pixels²)", min_value=0, value=0, step=1)
+        exclude_border = st.checkbox("Exclude particles touching image border")
+        use_calibration = st.checkbox("Apply scale-bar calibration")
+        pixel_to_micron = None
+        if use_calibration:
+            scale_bar_pixels = st.number_input("Scale bar length (pixels)", min_value=1, value=100, step=1)
+            scale_bar_microns = st.number_input("Scale bar length (microns)", min_value=0.001, value=10.0, step=1.0)
+            pixel_to_micron = calibrate_scale(scale_bar_pixels, scale_bar_microns)
 
     if uploaded is None:
         st.info("Upload an image to begin.")
@@ -171,12 +198,27 @@ def main():
             ("Cleaned mask", intermediates["Cleaned mask"]),
         ]
         current_threshold = intermediates["threshold_value"]
-    particle_count = int(labels.max())
+    measurements = measure_particles(
+        labels,
+        pixel_to_micron=pixel_to_micron,
+        min_area_px=min_area_px,
+        exclude_border=exclude_border,
+    )
+    particle_count = len(measurements)
 
     st.subheader(f"Detected particles: {particle_count}")
     original_col, overlay_col = st.columns(2)
     original_col.image(image, caption="Original", use_container_width=True)
-    overlay_col.image(_contour_overlay(image, labels), caption="Particle contours", use_container_width=True)
+    overlay_col.image(_contour_overlay(image, labels, measurements), caption="Numbered particle contours", use_container_width=True)
+
+    st.subheader("Particle measurements")
+    st.dataframe(measurements, use_container_width=True, hide_index=True)
+    st.download_button(
+        "Download measurements as CSV",
+        data=measurements.to_csv(index=False).encode("utf-8"),
+        file_name="particle_measurements.csv",
+        mime="text/csv",
+    )
 
     st.subheader("Processing pipeline")
     stage_columns = st.columns(len(pipeline_images))
@@ -188,7 +230,11 @@ def main():
         st.subheader("Particle count vs confidence")
         confidence_values = sorted(set([round(index / 20, 2) for index in range(1, 21)] + [yolo_confidence]))
         confidence_counts = [
-            int(masks_to_label_mask(masks, confidences, image.shape, value).max())
+            len(measure_particles(
+                masks_to_label_mask(masks, confidences, image.shape, value),
+                min_area_px=min_area_px,
+                exclude_border=exclude_border,
+            ))
             for value in confidence_values
         ]
         marked_count = confidence_counts[confidence_values.index(yolo_confidence)]
@@ -215,6 +261,8 @@ def main():
             illumination_kernel,
             use_watershed,
             peak_separation,
+            min_area_px,
+            exclude_border,
         )
         marked_count = counts[thresholds.index(int(round(current_threshold)))]
         figure.add_trace(go.Scatter(x=thresholds, y=counts, mode="lines+markers", name="Count"))

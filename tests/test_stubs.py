@@ -6,13 +6,12 @@ import cv2
 import numpy as np
 import pytest
 
-from analyzer import calibration, io, measure, segment, stats
+from analyzer import calibration, io, segment, stats
 
 
 @pytest.mark.parametrize(
     ("function", "args"),
     [
-        (measure.measure_particles, (None,)),
         (stats.summarize_sizes, ([],)),
         (stats.size_distribution, ([],)),
     ],
