@@ -9,6 +9,7 @@ from analyzer.io import load_image
 from analyzer.calibration import calibrate_scale
 from analyzer.measure import measure_particles
 from analyzer.segment import segment_particles
+from analyzer.stats import size_distribution, summarize_sizes
 from analyzer.yolo_segment import masks_to_label_mask, predict_yolo_masks
 
 
@@ -219,6 +220,52 @@ def main():
         file_name="particle_measurements.csv",
         mime="text/csv",
     )
+
+    diameter_column = "equivalent_diameter_um" if pixel_to_micron is not None else "equivalent_diameter_px"
+    diameter_unit = "µm" if pixel_to_micron is not None else "px"
+    diameters = measurements[diameter_column].to_numpy(dtype=float)
+    summary = summarize_sizes(diameters)
+    st.subheader(f"Number-weighted equivalent diameter statistics ({diameter_unit})")
+    stat_columns = st.columns(5)
+    for column, label, key in zip(
+        stat_columns,
+        ["Mean", "Median", "D10", "D50", "D90"],
+        ["mean", "median", "d10", "d50", "d90"],
+    ):
+        value = summary[key]
+        column.metric(label, "—" if value is None else f"{value:.3g} {diameter_unit}")
+
+    st.subheader("Particle size distribution")
+    if summary["count"] == 0:
+        st.info("No particles remain after filtering, so the distributions are empty.")
+    else:
+        distribution = size_distribution(diameters)
+        histogram, cdf = st.columns(2)
+        histogram_figure = go.Figure(go.Histogram(
+            x=diameters,
+            nbinsx=min(30, max(1, int(np.ceil(np.sqrt(len(diameters)))))),
+            name="Particles",
+        ))
+        histogram_figure.update_layout(
+            xaxis_title=f"Equivalent circular diameter ({diameter_unit})",
+            yaxis_title="Number of particles",
+            height=360,
+        )
+        histogram.plotly_chart(histogram_figure, use_container_width=True)
+        cdf_figure = go.Figure(go.Scatter(
+            x=distribution["diameters"],
+            y=distribution["cumulative_fraction"],
+            mode="lines+markers",
+            line_shape="hv",
+            name="Cumulative fraction",
+        ))
+        cdf_figure.update_layout(
+            xaxis_title=f"Equivalent circular diameter ({diameter_unit})",
+            yaxis_title="Cumulative fraction",
+            yaxis={"range": [0, 1], "tickformat": ".0%"},
+            height=360,
+        )
+        cdf.plotly_chart(cdf_figure, use_container_width=True)
 
     st.subheader("Processing pipeline")
     stage_columns = st.columns(len(pipeline_images))

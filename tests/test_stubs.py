@@ -6,19 +6,7 @@ import cv2
 import numpy as np
 import pytest
 
-from analyzer import calibration, io, segment, stats
-
-
-@pytest.mark.parametrize(
-    ("function", "args"),
-    [
-        (stats.summarize_sizes, ([],)),
-        (stats.size_distribution, ([],)),
-    ],
-)
-def test_unimplemented_processing_functions_are_stubs(function, args):
-    with pytest.raises(NotImplementedError):
-        function(*args)
+from analyzer import calibration, io, segment
 
 
 def encode_image(image, extension=".png"):
